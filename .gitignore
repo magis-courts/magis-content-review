@@ -1,0 +1,10 @@
+# Never commit unpublished post copy, passwords, keys or build output
+local/
+posts.json
+.env
+firebase-config.json
+build/node_modules/
+build/dist/
+build/.cache/
+handoff/
+*.log

@@ -1,0 +1,8 @@
+{
+  "apiKey": "paste from Firebase project settings",
+  "authDomain": "magis-content-review.firebaseapp.com",
+  "projectId": "magis-content-review",
+  "storageBucket": "magis-content-review.firebasestorage.app",
+  "messagingSenderId": "paste from Firebase project settings",
+  "appId": "paste from Firebase project settings"
+}

@@ -1,0 +1,142 @@
+rules_version = '2';
+
+// Magis Content Review rules.
+// Every person signs in with their own email and password. The users document holds their name, role and tabs.
+// Only the Firebase console writes users and tabKeys. The app can never change who has access.
+// A person reads and writes comments only on tabs listed in their users document.
+// The key for a tab's encrypted posts is released only to people on that tab.
+// Nothing is ever hard deleted. Fields have size limits. Every other path is closed.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+    function profile() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+    function hasProfile() {
+      return signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+    // Reviewers and the admin read and write on their own tabs.
+    function canTab(tab) {
+      return hasProfile() && tab in profile().tabs && profile().role in ['reviewer', 'admin'];
+    }
+    function isAdmin() {
+      return hasProfile() && profile().role == 'admin';
+    }
+    function me() {
+      return profile().name;
+    }
+    function text(v, max) {
+      return v is string && v.size() > 0 && v.size() <= max;
+    }
+    function optText(v, max) {
+      return v is string && v.size() <= max;
+    }
+    function batchOk(b) {
+      return b.size() > 0 && b.size() <= 40;
+    }
+    function changed() {
+      return request.resource.data.diff(resource.data).affectedKeys();
+    }
+
+    // Who a person is. Read your own document. No client writes.
+    match /users/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    // The key for one tab. Released only to people on that tab. No client writes.
+    match /tabKeys/{tab} {
+      allow read: if canTab(tab);
+      allow write: if false;
+    }
+
+    // Notification bell: comments the admin has marked as read. Only the admin, only their own list.
+    match /reads/{uid}/items/{commentId} {
+      allow read: if isAdmin() && request.auth.uid == uid;
+      allow create, update: if isAdmin() && request.auth.uid == uid
+        && commentId.size() <= 40
+        && request.resource.data.keys().hasOnly(['at'])
+        && request.resource.data.at == request.time;
+      allow delete: if false;
+    }
+
+    match /tabs/{tab}/batches/{batch}/threads/{threadId} {
+      allow read: if canTab(tab) && batchOk(batch);
+
+      allow create: if canTab(tab) && batchOk(batch)
+        && threadId.size() <= 40
+        && request.resource.data.keys().hasOnly(['post_id', 'quote', 'qStart', 'author', 'uid', 'createdAt', 'status'])
+        && request.resource.data.keys().hasAll(['post_id', 'quote', 'author', 'uid', 'createdAt', 'status'])
+        && text(request.resource.data.post_id, 64)
+        && optText(request.resource.data.quote, 600)
+        && (!('qStart' in request.resource.data) || (request.resource.data.qStart is int && request.resource.data.qStart >= 0 && request.resource.data.qStart <= 20000))
+        && request.resource.data.author == me()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.status == 'open';
+
+      // Resolve and reopen are open to every reviewer on the tab. No other field can change.
+      allow update: if canTab(tab) && batchOk(batch)
+        && changed().hasOnly(['status', 'resolvedBy', 'resolvedAt', 'reopenedBy', 'reopenedAt'])
+        && request.resource.data.status in ['open', 'resolved']
+        && (!('resolvedBy' in changed()) || request.resource.data.resolvedBy == me())
+        && (!('reopenedBy' in changed()) || request.resource.data.reopenedBy == me())
+        && (!('resolvedAt' in changed()) || request.resource.data.resolvedAt == request.time)
+        && (!('reopenedAt' in changed()) || request.resource.data.reopenedAt == request.time);
+
+      allow delete: if false;
+    }
+
+    match /tabs/{tab}/batches/{batch}/comments/{commentId} {
+      allow read: if canTab(tab) && batchOk(batch);
+
+      allow create: if canTab(tab) && batchOk(batch)
+        && commentId.size() <= 40
+        && request.resource.data.keys().hasOnly(['threadId', 'post_id', 'body', 'author', 'uid', 'createdAt', 'isReply', 'deleted'])
+        && request.resource.data.keys().hasAll(['threadId', 'post_id', 'body', 'author', 'uid', 'createdAt', 'isReply', 'deleted'])
+        && text(request.resource.data.threadId, 40)
+        && text(request.resource.data.post_id, 64)
+        && text(request.resource.data.body, 4000)
+        && request.resource.data.author == me()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.isReply is bool
+        && request.resource.data.deleted == false
+        && existsAfter(/databases/$(database)/documents/tabs/$(tab)/batches/$(batch)/threads/$(request.resource.data.threadId));
+
+      // Only the author can edit or soft delete a comment. A hard delete happens in the Firebase console.
+      allow update: if canTab(tab) && batchOk(batch)
+        && resource.data.uid == request.auth.uid
+        && (
+          (changed().hasOnly(['body', 'editedAt'])
+            && text(request.resource.data.body, 4000)
+            && request.resource.data.editedAt == request.time)
+          ||
+          (changed().hasOnly(['deleted', 'deletedAt'])
+            && request.resource.data.deleted == true
+            && request.resource.data.deletedAt == request.time)
+        );
+
+      allow delete: if false;
+    }
+
+    match /tabs/{tab}/batches/{batch}/postStatus/{postId} {
+      allow read: if canTab(tab) && batchOk(batch);
+
+      allow create, update: if canTab(tab) && batchOk(batch)
+        && postId.size() <= 64
+        && request.resource.data.keys().hasOnly(['status', 'by', 'at', 'uid'])
+        && request.resource.data.keys().hasAll(['status', 'by', 'at', 'uid'])
+        && request.resource.data.status in ['Draft', 'For Revision', 'Approved']
+        && (request.resource.data.by == me() || request.resource.data.by == 'Auto')
+        && request.resource.data.at == request.time
+        && request.resource.data.uid == request.auth.uid;
+
+      allow delete: if false;
+    }
+  }
+}
